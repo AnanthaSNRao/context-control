@@ -1,0 +1,4 @@
+.DS_Store
+# Written by Claude Code when it loads the mod; regenerated per build.
+.claude-plugin/types/
+node_modules/

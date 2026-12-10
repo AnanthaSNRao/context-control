@@ -1,0 +1,37 @@
+{
+  "name": "context-control",
+  "version": "0.1.0",
+  "description": "View, pin and prune what fills your Claude Code context: per-item, deterministic, with stubs and restore.",
+  "author": {
+    "name": "AnanthaSNRao"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/AnanthaSNRao/context-control",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "targetPercent": {
+      "type": "number",
+      "title": "Compact target (%)",
+      "description": "When /compact or auto-compact runs, marked items are pruned first; if that brings the context under this % of the window, no summary runs.",
+      "default": 60
+    },
+    "keepRecent": {
+      "type": "number",
+      "title": "Protected recent messages",
+      "description": "Messages at the end of the conversation that are never pruned.",
+      "default": 4
+    },
+    "confirmWhenWarm": {
+      "type": "boolean",
+      "title": "Ask while the cache is warm",
+      "description": "Before pruning while the prompt cache is warm, show the re-cache cost and offer to wait until it goes cold.",
+      "default": true
+    },
+    "pruneOnCompact": {
+      "type": "boolean",
+      "title": "Prune marks on /compact",
+      "description": "Apply marked items when /compact or auto-compact runs, and ask the summary to keep pinned items.",
+      "default": true
+    }
+  }
+}
