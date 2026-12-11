@@ -57,3 +57,21 @@ export function costLine(c: PruneCost): string {
   if (!c.isWarm) return `cache cold: no re-cache cost, next request ≈${fmt(c.savedNow)} cheaper`
   return `cache warm: re-caches ≈${fmt(c.tail - c.saved)} tok now (≈${fmt(c.extraNow)} extra), pays back in ≈${c.paybackRequests} request(s)`
 }
+
+/** What putting `items` back costs: the tail is re-cached, now larger by what returns. */
+export function restoreCost(
+  index: Pick<ContextIndex, 'msgTokens'>,
+  items: readonly { msg: number; tokens: number }[],
+  cache: { isWarm: boolean; ttl: string } | undefined,
+): { added: number; tail: number; isWarm: boolean; extraNow: number; line: string } {
+  const added = items.reduce((s, i) => s + i.tokens, 0)
+  const first = items.length ? Math.min(...items.map(i => i.msg)) : index.msgTokens.length
+  const tail = tailFrom(index, first)
+  const isWarm = cache?.isWarm ?? false
+  const write = cacheWrite(cache?.ttl ?? '5m')
+  const extraNow = isWarm ? Math.round((tail + added) * write - tail * CACHE_READ) : Math.round(added * write)
+  const line = isWarm
+    ? `cache warm: re-caches ≈${fmt(tail + added)} tok now (≈${fmt(extraNow)} extra), then ≈${fmt(added)} more per request`
+    : `cache cold: adds ≈${fmt(added)} tok to the next request`
+  return { added, tail, isWarm, extraNow, line }
+}

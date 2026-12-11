@@ -30,7 +30,7 @@ test('filter, sort and mode buttons change the view', async $ => {
 
   expect(await label('filter')).toBe('all')
   await ui.press({ key: 'filter' })
-  expect(await label('filter')).toBe('tool results')
+  expect(await label('filter')).toBe('suggested')
 
   expect(await label('sort')).toBe('by size')
   await ui.press({ key: 'sort' })
@@ -39,5 +39,19 @@ test('filter, sort and mode buttons change the view', async $ => {
   expect(await label('mode')).toBe('press marks')
   await ui.press({ key: 'mode' })
   expect(await label('mode')).toBe('press pins')
+  await ui.unmount()
+})
+
+test('the context switcher stays on main when there are no subagents', async ($, on) => {
+  // The engine beneath: no subagents, an empty conversation.
+  on('agent.list', () => ({ value: [] }))
+  on('session.messages', () => ({ value: [] }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000 }, rateLimits: [] } }))
+  on('clock.now', () => ({ value: 1_000 }))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ key: 'context' }))?.text).toBe('context: main')
+  await ui.press({ key: 'context' })
+  expect((await ui.find({ key: 'context' }))?.text).toBe('context: main')
+  expect((await ui.find({ key: 'apply' }))?.text).toBe('apply')
   await ui.unmount()
 })

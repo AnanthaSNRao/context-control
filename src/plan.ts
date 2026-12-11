@@ -73,7 +73,7 @@ const bare = (m: SessionMessage): SessionMessage => {
 }
 
 /** Where each item lives among the rows: the rows a rebuild must touch. */
-function locate(rows: readonly SessionMessage[], api: readonly ApiMessage[], items: readonly CtxItem[]) {
+export function locate(rows: readonly SessionMessage[], api: readonly ApiMessage[], items: readonly CtxItem[]) {
   const resultRow = new Map<string, number>()
   const useRow = new Map<string, number>()
   rows.forEach((r, i) => {
@@ -254,4 +254,72 @@ export function resolveIds<T extends { id: string; short: string }>(
     else unknown.push(t)
   }
   return { hits, unknown }
+}
+
+export type RestoreResult = {
+  messages: SessionMessage[]
+  /** Tool-result ids whose original text is back in place. */
+  restored: string[]
+  skipped: { id: string; reason: string }[]
+  /** Estimated tokens the restore adds back. */
+  tokensAdded: number
+}
+
+/**
+ * Put pruned tool results' original text back in place. A rebuilt row keeps
+ * only text, so a row that still holds a live image is left alone (restoring
+ * it would drop the image). Image stub lines in a restored result are kept.
+ */
+export function planRestore(input: {
+  rows: readonly SessionMessage[]
+  api: readonly ApiMessage[]
+  /** Original text by tool_use_id. */
+  texts: ReadonlyMap<string, string>
+}): RestoreResult {
+  const { rows, api, texts } = input
+  const { index } = indexWithBlocks(api)
+  const unitOf = locate(rows, api, index.items)
+  const resultRow = new Map<string, number>()
+  rows.forEach((r, i) => {
+    for (const t of r.toolResults ?? []) resultRow.set(t.tool_use_id, i)
+  })
+
+  const skipped: { id: string; reason: string }[] = []
+  const byRow = new Map<number, string[]>()
+  for (const id of texts.keys()) {
+    const row = resultRow.get(id)
+    const current = row === undefined ? undefined : rows[row]?.toolResults?.find(t => t.tool_use_id === id)
+    if (row === undefined || !current) {
+      skipped.push({ id, reason: 'no longer in the conversation' })
+      continue
+    }
+    if (!current.text.startsWith(STUB_PREFIX)) {
+      skipped.push({ id, reason: 'not pruned' })
+      continue
+    }
+    const liveImage = index.items.find(i => i.kind === 'image' && (unitOf.get(i.id) ?? []).includes(row))
+    if (liveImage) {
+      skipped.push({ id, reason: `restoring it would drop ${liveImage.short} in the same message` })
+      continue
+    }
+    byRow.set(row, [...(byRow.get(row) ?? []), id])
+  }
+
+  const restored: string[] = []
+  let tokensAdded = 0
+  const messages = rows.map((row, r) => {
+    const ids = byRow.get(r)
+    if (!ids) return row
+    const toolResults = (row.toolResults ?? []).map(t => {
+      if (!ids.includes(t.tool_use_id)) return { tool_use_id: t.tool_use_id, isError: t.isError, text: t.text }
+      const original = texts.get(t.tool_use_id) ?? ''
+      const [stub = '', ...rest] = t.text.split('\n')
+      const imageStubs = rest.filter(l => l.startsWith(STUB_PREFIX))
+      restored.push(t.tool_use_id)
+      tokensAdded += Math.max(0, estimateTokens(original) - estimateTokens(stub))
+      return { tool_use_id: t.tool_use_id, isError: t.isError, text: [original, ...imageStubs].join('\n') }
+    })
+    return { ...bare(row), toolResults }
+  })
+  return { messages, restored, skipped, tokensAdded }
 }

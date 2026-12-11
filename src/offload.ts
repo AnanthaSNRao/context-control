@@ -12,7 +12,15 @@ export type OffloadIndex = {
   version: 1
   items: Record<string, IndexEntry>
   /** Each prune, oldest first: what it removed (pruned + collateral). */
-  applies: { applyId: string; at: number; ids: string[] }[]
+  applies: Apply[]
+}
+
+export type Apply = {
+  applyId: string
+  at: number
+  ids: string[]
+  /** Ids put back in place, with when. */
+  restored?: Record<string, number>
 }
 
 export const emptyIndex = (): OffloadIndex => ({ version: 1, items: {}, applies: [] })
@@ -27,6 +35,35 @@ export function mergeIndex(index: OffloadIndex, originals: readonly Original[], 
     items[o.id] = { ...meta, applyId, at, file: fileFor(o.id) }
   }
   return { ...index, items, applies: [...index.applies, { applyId, at, ids: originals.map(o => o.id) }] }
+}
+
+/** Record that `ids` are back in place. */
+export function markRestored(index: OffloadIndex, ids: readonly string[], at: number): OffloadIndex {
+  const set = new Set(ids)
+  return {
+    ...index,
+    applies: index.applies.map(a => {
+      const hit = a.ids.filter(id => set.has(id) && !a.restored?.[id])
+      if (!hit.length) return a
+      return { ...a, restored: { ...a.restored, ...Object.fromEntries(hit.map(id => [id, at])) } }
+    }),
+  }
+}
+
+/** Ids of an apply that can still go back in place: tool results not yet restored. */
+export const restorable = (index: OffloadIndex, a: Apply): string[] =>
+  a.ids.filter(id => !a.restored?.[id] && index.items[id]?.kind === 'tool-result')
+
+/** The apply `/ctx undo` restores: the newest with something restorable. */
+export function undoTarget(index: OffloadIndex): Apply | undefined {
+  return [...index.applies].reverse().find(a => restorable(index, a).length > 0)
+}
+
+/** An apply by its number in the history (1 = newest) or its id. */
+export function findApply(index: OffloadIndex, ref: string): Apply | undefined {
+  const n = Number(ref)
+  if (Number.isInteger(n) && n >= 1) return [...index.applies].reverse()[n - 1]
+  return index.applies.find(a => a.applyId === ref)
 }
 
 /** An entry by full id or short id (the newest when a short id repeats). */
@@ -91,4 +128,9 @@ export async function loadOriginal($: EngineInterface, idOrShort: string): Promi
   const entry = findEntry(await readIndex($), idOrShort)
   if (!entry) return undefined
   return JSON.parse(await readAll($, `${await sessionDir($)}/items/${entry.file}`)) as Original
+}
+
+export async function recordRestored($: EngineInterface, ids: readonly string[]): Promise<void> {
+  const index = markRestored(await readIndex($), ids, await $.clock.now())
+  await $.fs.write(`${await sessionDir($)}/index.json`, JSON.stringify(index))
 }

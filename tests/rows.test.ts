@@ -33,7 +33,7 @@ test('rows sort by size by default and keep order when asked', () => {
 test('rows filter by kind, and the filter cycles through every kind', () => {
   const none = new Set<string>()
   expect(paneRows(items, { ...DEFAULT_VIEW, filter: 'image' }, none, none, 80).map(r => r.id)).toEqual(['img:c'])
-  expect(nextFilter('all')).toBe('tool-result')
+  expect(nextFilter('all')).toBe('suggested')
   expect(nextFilter('image')).toBe('all')
 })
 

@@ -13,13 +13,23 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import { readConfig, DEFAULTS, type Config } from '../src/config'
-import { costLine, pruneCost } from '../src/cost'
+import { costLine, pruneCost, restoreCost } from '../src/cost'
 import { blockText, buildIndex, indexWithBlocks } from '../src/model'
-import { loadOriginal, saveOriginals } from '../src/offload'
-import { planPrune, resolveIds, type PlanResult } from '../src/plan'
-import { allReport, fmt, summaryReport, toolsReport } from '../src/report'
+import {
+  findApply,
+  findEntry,
+  loadOriginal,
+  readIndex,
+  recordRestored,
+  restorable,
+  saveOriginals,
+  undoTarget,
+} from '../src/offload'
+import { planPrune, planRestore, resolveIds, type PlanResult } from '../src/plan'
+import { allReport, fmt, historyReport, suggestReport, summaryReport, toolsReport } from '../src/report'
+import { SUGGEST_DEFAULTS, suggest, suggestedTokens, type Suggestion } from '../src/suggest'
 import { decideCompaction, summaryInstructions } from '../src/policy'
-import { MARK, readSnapshot, readUsage, startPrune } from '../src/session'
+import { MARK, listAgents, readAgentSnapshot, readSnapshot, readUsage, startPrune } from '../src/session'
 import {
   DEFAULT_VIEW,
   FILTER_LABEL,
@@ -29,7 +39,8 @@ import {
   statusText,
   summarizeMarks,
 } from '../src/ui/rows'
-import type { CtxItem, PaneView, Snap } from '../types'
+import { agentTitle, agentUsage, agentsReport, findAgent, isLive, nextContext } from '../src/agents'
+import type { AgentSnap, CtxItem, PaneView, Snap } from '../types'
 
 const PANE = 'context-control'
 
@@ -41,13 +52,16 @@ let queued: { cancel: () => void; label: string } | undefined
 // Bump a shape tag when that value's meaning changes: old stored values are then ignored.
 const marks = atom({ plugin: 'context-control', key: 'marks' } as const, [], { shape: 'marks-1' })
 const pins = atom({ plugin: 'context-control', key: 'pins' } as const, [], { shape: 'pins-1' })
-const view = atom({ plugin: 'context-control', key: 'view' } as const, DEFAULT_VIEW, { shape: 'view-1' })
-const snap = atom({ plugin: 'context-control', key: 'snap' } as const, null, { shape: 'snap-3' })
+const view = atom({ plugin: 'context-control', key: 'view' } as const, DEFAULT_VIEW, { shape: 'view-2' })
+const snap = atom({ plugin: 'context-control', key: 'snap' } as const, null, { shape: 'snap-4' })
 const queuedLabel = atom({ plugin: 'context-control', key: 'queued' } as const, null, { shape: 'queued-1' })
+const agentSel = atom({ plugin: 'context-control', key: 'agentSel' } as const, null, { shape: 'agentSel-1' })
+const agentSnap = atom({ plugin: 'context-control', key: 'agentSnap' } as const, null, { shape: 'agentSnap-1' })
 
 const USAGE =
-  'context-control: /ctx [all|tools|open] · /ctx mark|unmark|pin|unpin <id...> · ' +
-  '/ctx prune [id...] (no ids: the marked ones) · /ctx prune-thinking · /ctx show <id>'
+  'context-control: /ctx [all|tools|open|suggest] · /ctx suggest mark · /ctx mark|unmark|pin|unpin <id...> · ' +
+  '/ctx prune [id...] (no ids: the marked ones) · /ctx prune-thinking · /ctx show <id> · ' +
+  '/ctx history · /ctx undo · /ctx restore <n|id...>'
 
 /** The registered tool's name as the model calls it. */
 const RESTORE_TOOL = 'mcp__context-control__ctx_restore'
@@ -81,6 +95,17 @@ function skippedLine(plan: PlanResult): string | undefined {
   return `context-control: skipped ${[...byReason].map(([why, ids]) => `${ids.join(', ')} (${why})`).join('; ')}`
 }
 
+/** Suggestions for the current settings; none when autoSuggest is off, unless `force`. */
+function suggestionsFor(
+  index: Snap['index'],
+  marks: readonly string[],
+  pins: readonly string[],
+  force = false,
+): Suggestion[] {
+  if (!config.autoSuggest && !force) return []
+  return suggest(index, new Set(marks), new Set(pins), { ...SUGGEST_DEFAULTS, largeTokens: config.largeResultTokens })
+}
+
 const toggle = (list: readonly string[], id: string): string[] =>
   list.includes(id) ? list.filter(x => x !== id) : [...list, id]
 
@@ -94,9 +119,35 @@ async function refresh($: EngineInterface): Promise<void> {
   await showStatus($)
 }
 
+/** Re-read the selected subagent's context (or clear it when the main one is selected). */
+async function refreshAgent($: EngineInterface): Promise<void> {
+  const sel = await read($, agentSel)
+  if (!sel) return void (await update($, agentSnap, () => null))
+  const s = await readAgentSnapshot($, sel)
+  if ('deny' in s) return void (await update($, agentSnap, () => null))
+  const next: AgentSnap = JSON.parse(
+    JSON.stringify({
+      index: s.index,
+      usage: s.usage,
+      at: await $.clock.now(),
+      agentId: sel,
+      title: agentTitle(s.agent),
+      isLive: isLive(s.agent),
+    }),
+  )
+  await update($, agentSnap, () => next)
+}
+
+/** Point the pane (and /ctx agent) at a subagent's context, or back at the main one. */
+async function selectContext($: EngineInterface, agentId: string | null): Promise<void> {
+  await update($, agentSel, () => agentId)
+  await refreshAgent($)
+}
+
 async function showStatus($: EngineInterface): Promise<void> {
   const [s, m, p] = await Promise.all([read($, snap), read($, marks), read($, pins)])
-  $.ui.status(statusText(s, new Set(m), new Set(p), queued ? `prune queued: ${queued.label}` : undefined))
+  const suggested = s ? suggestedTokens(suggestionsFor(s.index, m, p)) : 0
+  $.ui.status(statusText(s, new Set(m), new Set(p), queued ? `prune queued: ${queued.label}` : undefined, suggested))
 }
 
 async function setMarks($: EngineInterface, change: (list: string[]) => string[]): Promise<void> {
@@ -178,6 +229,31 @@ function queuePrune($: EngineInterface, spec: string, label: string, msLeft: num
   void update($, queuedLabel, () => label).then(() => showStatus($))
 }
 
+/**
+ * Put pruned tool results back in place. Restoring changes the conversation
+ * too, so a warm cache asks first. Answers a line for the person.
+ */
+async function requestRestore($: EngineInterface, ids: readonly string[], label: string): Promise<string> {
+  if (!ids.length) return 'context-control: nothing to restore.'
+  const [s, offload] = await Promise.all([readSnapshot($), readIndex($)])
+  if ('deny' in s) return `context-control: can't read this session (${s.deny}).`
+  const wanted = new Set(ids)
+  const stubs = s.index.items.filter(i => wanted.has(i.id) && i.isPruned)
+  if (!stubs.length) return 'context-control: none of those are pruned in the conversation now.'
+  const cost = restoreCost(
+    s.index,
+    stubs.map(i => ({ msg: i.msg, tokens: offload.items[i.id]?.tokens ?? 0 })),
+    s.usage?.cache,
+  )
+  const what = `${label} (≈${fmt(cost.added)} tok back)`
+  if (cost.isWarm && config.confirmWhenWarm) {
+    const answer = await $.ui.ask(`Restore ${what}? ${cost.line}.`, ['Restore now', 'Cancel']).catch(() => 'Cancel')
+    if (answer !== 'Restore now') return 'context-control: restore cancelled.'
+  }
+  startPrune($, `restore=${stubs.map(i => i.id).join(',')}`, () => void refresh($))
+  return `context-control: restoring ${what}…`
+}
+
 /** Prune the marked items. */
 async function applyMarks($: EngineInterface): Promise<string> {
   const [s, m, p] = await Promise.all([read($, snap), read($, marks), read($, pins)])
@@ -193,6 +269,10 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     // A reload drops the queued prune's timer: don't show one that won't run.
     if (!queued) await update($, queuedLabel, () => null)
+    // While the pane shows a running subagent, keep its context current.
+    $.clock.every(5_000, () => {
+      void read($, agentSnap).then(a => (a?.isLive ? refreshAgent($) : undefined))
+    })
     await $.command.register({
       name: 'ctx',
       description: 'context-control: see, mark, pin and prune what fills your context (/ctx open for the pane)',
@@ -224,10 +304,72 @@ export const register: Register = (on, options) => {
     return measured
   })
 
+  // A subagent finished a turn: re-read it if the pane shows it.
+  on('turn.complete', async ($, e, next) => {
+    const done = await next(e)
+    const id = (e as { agentId?: string }).agentId
+    if (id !== undefined && id === (await read($, agentSel))) void refreshAgent($)
+    return done
+  })
+
   on('command.run', { command: 'ctx' }, async ($, e) => {
     const [verb = '', ...args] = e.args.trim().split(/\s+/).filter(Boolean)
-    const known = ['', 'list', 'all', 'tools', 'open', 'pane', 'mark', 'unmark', 'pin', 'unpin', 'prune', 'prune-thinking', 'thinking', 'show']
+    const known = ['', 'list', 'all', 'tools', 'open', 'pane', 'mark', 'unmark', 'pin', 'unpin', 'prune', 'prune-thinking', 'thinking', 'show', 'suggest', 'history', 'undo', 'restore', 'agents', 'agent']
     if (!known.includes(verb)) return { text: USAGE }
+
+    if (verb === 'agents') return { text: agentsReport(await listAgents($), await read($, agentSel)) }
+
+    if (verb === 'agent') {
+      if (!args[0] || args[0] === 'main') {
+        await selectContext($, null)
+        return { text: 'context-control: showing the main conversation.' }
+      }
+      const agent = findAgent(await listAgents($), args[0])
+      if (!agent) return { text: `context-control: no subagent ${args[0]}. See /ctx agents.` }
+      await selectContext($, agent.id)
+      const a = await read($, agentSnap)
+      if (!a) return { text: `context-control: can't read ${agentTitle(agent)}'s context.` }
+      const [mk, pn] = [await read($, marks), await read($, pins)]
+      const body = summaryReport(a.index, a.usage, 15, suggestionsFor(a.index, mk, pn)).replace(/^context-control · /, '')
+      const note = a.isLive
+        ? "Marks here apply at this agent's next compaction (when it fills up)."
+        : "This agent has finished: its context is no longer used, so there's nothing to prune."
+      return { text: `context-control · agent: ${a.title} · ${body}\n${note}` }
+    }
+
+    if (verb === 'history') {
+      const offload = await readIndex($).catch(() => undefined)
+      if (!offload) return { text: "context-control: can't read the prune history." }
+      return { text: historyReport(offload.applies, offload.items, await $.clock.now()) }
+    }
+
+    if (verb === 'undo' || verb === 'restore') {
+      const offload = await readIndex($).catch(() => undefined)
+      if (!offload) return { text: "context-control: can't read the prune history." }
+      if (verb === 'undo' || !args.length) {
+        const last = undoTarget(offload)
+        if (!last) return { text: 'context-control: nothing to undo (images and thinking stay viewable with /ctx show <id>).' }
+        return { text: await requestRestore($, restorable(offload, last), 'the last prune') }
+      }
+      const apply = args.length === 1 ? findApply(offload, args[0] ?? '') : undefined
+      if (apply) {
+        const ids = restorable(offload, apply)
+        if (!ids.length) return { text: `context-control: prune ${args[0]} has no tool results left to put back.` }
+        return { text: await requestRestore($, ids, `prune ${args[0]}`) }
+      }
+      const entries = args.map(a => ({ a, e: findEntry(offload, a) }))
+      const missing = entries.filter(x => !x.e).map(x => x.a)
+      if (missing.length) return { text: `context-control: no pruned item or prune number ${missing.join(', ')}. See /ctx history.` }
+      const notInPlace = entries.filter(x => x.e?.kind !== 'tool-result').map(x => x.a)
+      if (notInPlace.length) {
+        return {
+          text:
+            `context-control: ${notInPlace.join(', ')}: images and thinking can't go back in place. ` +
+            'View them with /ctx show <id>; Claude can use ctx_restore.',
+        }
+      }
+      return { text: await requestRestore($, entries.map(x => x.e?.id ?? ''), `${entries.length} item(s)`) }
+    }
 
     if (verb === 'show') {
       if (!args[0]) return { text: 'context-control: usage: /ctx show <id>' }
@@ -248,11 +390,23 @@ export const register: Register = (on, options) => {
     if ('deny' in s) return { text: `context-control: can't read this session (${s.deny}).` }
     const { index, usage } = s
 
-    if (verb === '' || verb === 'list') return { text: summaryReport(index, usage) }
+    const pinned = await read($, pins)
+    const marked = await read($, marks)
+
+    if (verb === '' || verb === 'list') {
+      return { text: summaryReport(index, usage, 15, suggestionsFor(index, marked, pinned)) }
+    }
+    if (verb === 'suggest') {
+      const list = suggestionsFor(index, marked, pinned, true)
+      if (args[0] !== 'mark') return { text: suggestReport(index, list, usage) }
+      if (!list.length) return { text: 'context-control: nothing to suggest right now.' }
+      await setMarks($, l => [...new Set([...l, ...list.map(x => x.id)])])
+      return {
+        text: `context-control: marked ${list.length} suggested item(s), ≈${fmt(suggestedTokens(list))} tok. Prune them with /ctx prune.`,
+      }
+    }
     if (verb === 'all') return { text: allReport(index, usage) }
     if (verb === 'tools') return { text: toolsReport(index, usage) }
-
-    const pinned = await read($, pins)
 
     if (verb === 'prune-thinking' || verb === 'thinking') {
       // Pinned thinking is kept: the plan refuses any rebuild that would drop it.
@@ -273,7 +427,9 @@ export const register: Register = (on, options) => {
       return { text: 'context-control: all marks cleared.' }
     }
 
-    const { hits, unknown } = resolveIds(args, index.items)
+    const shown = await read($, agentSnap)
+    const mainIds = new Set(index.items.map(i => i.id))
+    const { hits, unknown } = resolveIds(args, [...index.items, ...(shown?.index.items ?? [])])
     if (unknown.length) return { text: `context-control: unknown id(s): ${unknown.join(', ')}. Run /ctx to list ids.` }
     if (!hits.length) return { text: USAGE }
     const ids = hits.map(h => h.id)
@@ -300,7 +456,16 @@ export const register: Register = (on, options) => {
         // prune <ids>
         const blocked = hits.filter(h => pinned.includes(h.id))
         if (blocked.length) return { text: `context-control: ${blocked.map(h => h.short).join(', ')} pinned; unpin to prune.` }
-        return { text: await requestPrune($, hits, `ids=${ids.join(',')}`, `${hits.length} item(s)`) }
+        // A subagent's items can't be pruned on demand: mark them for its next compaction.
+        const inAgent = hits.filter(h => !mainIds.has(h.id))
+        if (inAgent.length) {
+          await setMarks($, list => [...new Set([...list, ...inAgent.map(h => h.id)])])
+          if (inAgent.length === hits.length) {
+            return { text: `context-control: marked ${inAgent.length} subagent item(s); they go at that agent's next compaction.` }
+          }
+        }
+        const inMain = hits.filter(h => mainIds.has(h.id))
+        return { text: await requestPrune($, inMain, `ids=${inMain.map(h => h.id).join(',')}`, `${inMain.length} item(s)`) }
       }
     }
   })
@@ -329,20 +494,50 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
-    const [s, m, p, v, q] = await Promise.all([read($, snap), read($, marks), read($, pins), read($, view), read($, queuedLabel)])
+    const [main, m, p, v, q, sel, a] = await Promise.all([
+      read($, snap),
+      read($, marks),
+      read($, pins),
+      read($, view),
+      read($, queuedLabel),
+      read($, agentSel),
+      read($, agentSnap),
+    ])
+    // The context shown: the main conversation, or the selected subagent's.
+    const agent = sel && a?.agentId === sel ? a : null
+    const s = sel ? agent : main
     const markSet = new Set(m)
     const pinSet = new Set(p)
     const items = s?.index.items ?? []
-    const rows = paneRows(items, v, markSet, pinSet, e.props.bodyColumns)
     const sum = summarizeMarks(items, markSet, pinSet)
-    const cost = s && sum.applicable.length ? costLine(pruneCost(s.index, sum.applicable, s.usage?.cache)) : ''
+    const suggestions = s ? suggestionsFor(s.index, m, p) : []
+    const suggestedMap = new Map(suggestions.map(x => [x.id, x.reason]))
+    const rows = paneRows(items, v, markSet, pinSet, e.props.bodyColumns, suggestedMap)
+    const cost = !sel && s && sum.applicable.length ? costLine(pruneCost(s.index, sum.applicable, s.usage?.cache)) : ''
+    const onScreen = e.props.view.agentId
+    const header = sel ? (agent ? `agent: ${agent.title} · ${paneHeader(agent)}` : 'reading the agent’s context…') : paneHeader(main)
+    const apply = () =>
+      sel
+        ? $.ui.toast(
+            agent?.isLive
+              ? "Marks on this agent apply at its next compaction (when it fills up)."
+              : "This agent has finished: its context is no longer used.",
+          )
+        : applyMarks($).then(line => $.ui.toast(line))
+    const cycle = async () => {
+      await selectContext($, nextContext(await listAgents($), sel))
+      if (!(await read($, agentSel))) await refresh($)
+    }
     const setView = (change: (old: PaneView) => PaneView) => update($, view, change)
 
     const press = (id: string) => (v.mode === 'pin' ? togglePin($, id) : setMarks($, list => toggle(list, id)))
 
     return (
       <Box flexDirection="column">
-        <Text bold wrap="truncate">{paneHeader(s)}</Text>
+        <Text bold wrap="truncate">{header}</Text>
+        {onScreen && onScreen !== sel ? (
+          <Text dimColor wrap="truncate">The transcript shows a subagent: press t to inspect its context.</Text>
+        ) : null}
         <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
           <Button key="filter" plain hotkey="f" onPress={() => setView(o => ({ ...o, filter: nextFilter(o.filter) }))}>
             {FILTER_LABEL[v.filter]}
@@ -353,8 +548,11 @@ export const register: Register = (on, options) => {
           <Button key="mode" plain hotkey="m" onPress={() => setView(o => ({ ...o, mode: o.mode === 'mark' ? 'pin' : 'mark' }))}>
             {v.mode === 'mark' ? 'press marks' : 'press pins'}
           </Button>
-          <Button key="refresh" plain hotkey="r" onPress={() => refresh($)}>
+          <Button key="refresh" plain hotkey="r" onPress={() => (sel ? refreshAgent($) : refresh($))}>
             refresh
+          </Button>
+          <Button key="context" plain hotkey="t" onPress={cycle}>
+            {sel ? 'context: agent' : 'context: main'}
           </Button>
         </Box>
         <Box flexDirection="column" overflowY="scroll" flexGrow={1}>
@@ -373,12 +571,21 @@ export const register: Register = (on, options) => {
         {cost ? <Text dimColor wrap="truncate">{cost}</Text> : null}
         {q ? <Text color="warning" wrap="truncate">{`prune queued: ${q}, when the cache goes cold (/ctx prune cancel)`}</Text> : null}
         <Box flexDirection="row" columnGap={1}>
-          <Button key="apply" hotkey="a" variant="primary" onPress={() => applyMarks($).then(line => $.ui.toast(line))}>
-            apply
+          <Button key="apply" hotkey="a" variant="primary" onPress={apply}>
+            {sel ? 'apply (at its compaction)' : 'apply'}
           </Button>
           <Button key="clear" hotkey="c" onPress={() => setMarks($, () => [])}>
             clear marks
           </Button>
+          {suggestions.length ? (
+            <Button
+              key="accept"
+              hotkey="g"
+              onPress={() => setMarks($, l => [...new Set([...l, ...suggestions.map(x => x.id)])])}
+            >
+              {`mark ${suggestions.length} suggested (≈${fmt(suggestedTokens(suggestions))})`}
+            </Button>
+          ) : null}
         </Box>
       </Box>
     )
@@ -386,14 +593,19 @@ export const register: Register = (on, options) => {
 
   on('session.compact', async ($, e, next) => {
     const instructions = e.instructions ?? ''
-    // Subagents (main thread only for now) and summaries computed ahead: pass through.
-    if (e.agentId !== undefined || e.trigger === 'precompute') return next(e)
+    // Summaries computed ahead: pass through.
+    if (e.trigger === 'precompute') return next(e)
+    const agentId = e.agentId
 
-    // /compact or auto-compact: marks first, then the summary only if still needed.
-    if (!instructions.startsWith(MARK)) {
+    // /compact, auto-compact, or a subagent's own compaction: marks first, then
+    // the summary only if still needed. (Only the main thread takes our own
+    // MARK compactions: `$.session.compact` can't reach a subagent.)
+    if (!instructions.startsWith(MARK) || agentId !== undefined) {
       if (!config.pruneOnCompact) return next(e)
-      const api = await $.session.messages({ as: 'api' })
+      const api = await $.session.messages(agentId !== undefined ? { agentId, as: 'api' } : { as: 'api' })
       if ('deny' in api) return next(e)
+      const agent = agentId !== undefined ? (await listAgents($)).find(a => a.id === agentId) : undefined
+      const who = agent ? `context-control [${agent.description || agent.type}]` : 'context-control'
       const [markIds, pinIds] = [new Set(await read($, marks)), new Set(await read($, pins))]
 
       let messages = e.messages
@@ -413,7 +625,7 @@ export const register: Register = (on, options) => {
         }
       }
 
-      const usage = (await readUsage($))?.usage
+      const usage = agent ? agentUsage(agent) : (await readUsage($))?.usage
       const decision = decideCompaction({
         prunedTokens: plan?.tokensSaved ?? 0,
         tokens: usage?.tokens,
@@ -421,7 +633,8 @@ export const register: Register = (on, options) => {
         targetPercent: config.targetPercent,
       })
       if (plan && decision === 'prune-only') {
-        $.ui.log(`${outcomeLine(plan)} · under ${config.targetPercent}% of the window, so no summary was needed`)
+        $.ui.log(`${outcomeLine(plan).replace('context-control', who)} · under ${config.targetPercent}% of the window, so no summary was needed`)
+        if (agent) void refreshAgent($)
         return { messages }
       }
 
@@ -435,8 +648,9 @@ export const register: Register = (on, options) => {
       if (plan || pinned.length) {
         const first = plan ? `pruned ${kindCount(plan.pruned)} (≈${fmt(plan.tokensSaved)} tok) first, then ` : ''
         const keep = pinned.length ? `; the summary was asked to keep ${pinned.length} pinned item(s)` : ''
-        $.ui.log(`context-control: ${first}the summary ran${keep}`)
+        $.ui.log(`${who}: ${first}the summary ran${keep}`)
       }
+      if (agent) void refreshAgent($)
       return result
     }
 
@@ -444,6 +658,25 @@ export const register: Register = (on, options) => {
     if ('deny' in api) return { skip: `context-control: can't read the conversation (${String(api.deny)}); nothing pruned` }
 
     const spec = instructions.slice(MARK.length)
+
+    if (spec.startsWith('restore=')) {
+      const texts = new Map<string, string>()
+      for (const id of spec.slice('restore='.length).split(',')) {
+        const o = await loadOriginal($, id).catch(() => undefined)
+        if (o?.kind === 'tool-result' && o.text !== undefined) texts.set(o.id, o.text)
+      }
+      const r = planRestore({ rows: e.messages, api, texts })
+      if (r.skipped.length) {
+        $.ui.log(`context-control: not restored: ${r.skipped.map(x => `${x.id.slice(-8)} (${x.reason})`).join('; ')}`)
+      }
+      if (!r.restored.length) return { skip: 'context-control: nothing to restore' }
+      await recordRestored($, r.restored).catch(err => $.ui.log(`context-control: couldn't record the restore (${String(err)})`))
+      $.ui.log(
+        `context-control: restored ${r.restored.length} result(s) in place · ≈${fmt(r.tokensAdded)} tok back · originals still saved`,
+      )
+      return { messages: r.messages }
+    }
+
     const targets = new Set(
       spec === 'thinking'
         ? buildIndex(api).items.filter(i => i.kind === 'thinking').map(i => i.id)

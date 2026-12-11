@@ -14,6 +14,10 @@ export type CtxItem = {
   tool?: string
   /** For an image inside a tool result: that result's tool_use_id. */
   parentId?: string
+  /** For a tool result: what makes two calls "the same" (tool + main input), when the tool has one. */
+  key?: string
+  /** With `key`: the part of the target it covered ('' = all of it, e.g. a Read with no range). */
+  scope?: string
   label: string
   tokens: number
   /** 1-based user turn the item belongs to. */
@@ -48,7 +52,7 @@ export type UsageSummary = {
 
 /** How the pane filters, sorts, and what a press on a row does. */
 export type PaneView = {
-  filter: 'all' | ItemKind
+  filter: 'all' | 'suggested' | ItemKind
   sort: 'size' | 'order'
   mode: 'mark' | 'pin'
 }
@@ -59,6 +63,14 @@ export type Snap = {
   usage?: UsageSummary
   /** `$.clock.now()` when read. */
   at: number
+}
+
+/** A subagent's context, as the pane shows it. */
+export type AgentSnap = Snap & {
+  agentId: string
+  title: string
+  /** Still running (its marks can still apply at its next compaction). */
+  isLive: boolean
 }
 
 declare module 'claude-code' {
@@ -72,6 +84,9 @@ declare module 'claude-code' {
       snap: Shaped<Snap | null>
       /** What a prune waiting for the cache to go cold will remove, or null. */
       queued: Shaped<string | null>
+      /** The subagent whose context the pane shows; null for the main conversation. */
+      agentSel: Shaped<string | null>
+      agentSnap: Shaped<AgentSnap | null>
     }
   }
 }

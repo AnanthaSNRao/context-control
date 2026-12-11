@@ -1,5 +1,6 @@
 // Plain-text reports for /ctx. Pure: takes the index and a usage summary.
 import type { ContextIndex, CtxItem, UsageSummary } from '../types'
+import type { Suggestion } from './suggest'
 
 export type { UsageSummary }
 
@@ -57,15 +58,21 @@ export function itemTable(items: readonly CtxItem[], turns: number): string[] {
 }
 
 const HELP =
-  'More: /ctx all · /ctx tools · Prune: /ctx prune <id...> (tool results) · /ctx prune-thinking'
+  'More: /ctx all · /ctx tools · /ctx suggest · /ctx open · Prune: /ctx prune <id...> · /ctx prune-thinking'
 
 /** `/ctx`: headline, categories, totals, the largest `top` items. */
-export function summaryReport(index: ContextIndex, usage: UsageSummary | undefined, top = 15): string {
+export function summaryReport(
+  index: ContextIndex,
+  usage: UsageSummary | undefined,
+  top = 15,
+  suggestions: readonly Suggestion[] = [],
+): string {
   const live = index.items.filter(i => !i.isPruned).sort((a, b) => b.tokens - a.tokens)
   return [
     headline(usage),
     categoryLine(usage),
     totalsLine(index),
+    suggestLine(suggestions),
     '',
     `largest ${Math.min(top, live.length)} of ${live.length} items:`,
     ...itemTable(live.slice(0, top), index.turns),
@@ -100,5 +107,60 @@ export function toolsReport(index: ContextIndex, usage: UsageSummary | undefined
     ...index.byTool.map(r => `  ${r.tool.padEnd(w)}  ${String(r.count).padStart(7)}  ${('≈' + fmt(r.tokens)).padStart(6)}`),
     '',
     HELP,
+  ].join('\n')
+}
+
+/** `/ctx suggest`: what is likely safe to prune, and why. */
+export function suggestReport(index: ContextIndex, list: readonly Suggestion[], usage: UsageSummary | undefined): string {
+  if (!list.length) return `${headline(usage)}\n\nNo suggestions: nothing looks stale or oversized right now.`
+  const byId = new Map(index.items.map(i => [i.id, i]))
+  const rows = list.flatMap(s => {
+    const item = byId.get(s.id)
+    return item ? [{ ...item, label: `${item.label} — ${s.detail}` }] : []
+  })
+  const total = list.reduce((n, s) => n + s.tokens, 0)
+  return [
+    headline(usage),
+    '',
+    `${list.length} suggestion(s), ≈${fmt(total)} tok:`,
+    ...itemTable(rows, index.turns),
+    '',
+    'Mark them all: /ctx suggest mark · or mark some: /ctx mark <id...> · then /ctx prune',
+  ].join('\n')
+}
+
+/** The line /ctx adds under its totals when there are suggestions. */
+export const suggestLine = (list: readonly Suggestion[]): string | undefined =>
+  list.length ? `  suggested: ${list.length} item(s) ≈${fmt(list.reduce((n, s) => n + s.tokens, 0))} tok — /ctx suggest` : undefined
+
+/** `/ctx history`: each prune, newest first, with what can still be undone. */
+export function historyReport(
+  applies: readonly { applyId: string; at: number; ids: string[]; restored?: Record<string, number> }[],
+  entries: Readonly<Record<string, { short: string; kind: string; tokens: number }>>,
+  now: number,
+): string {
+  if (!applies.length) return 'context-control: nothing pruned in this session yet.'
+  const ago = (at: number) => {
+    const m = Math.round((now - at) / 60_000)
+    return m < 1 ? 'just now' : m < 60 ? `${m}m ago` : `${Math.round(m / 60)}h ago`
+  }
+  const lines = [...applies].reverse().map((a, i) => {
+    const items = a.ids.map(id => entries[id]).filter((e): e is NonNullable<typeof e> => !!e)
+    const tokens = items.reduce((s, e) => s + e.tokens, 0)
+    const kinds = ['tool-result', 'thinking', 'image']
+      .map(k => [k, items.filter(e => e.kind === k).length] as const)
+      .filter(([, n]) => n)
+      .map(([k, n]) => `${n} ${k === 'tool-result' ? 'result(s)' : k === 'image' ? 'image(s)' : 'thinking'}`)
+      .join(', ')
+    const back = Object.keys(a.restored ?? {}).length
+    const state = back === 0 ? '' : back >= a.ids.filter(id => entries[id]?.kind === 'tool-result').length ? ' · undone' : ` · ${back} restored`
+    return `  ${String(i + 1).padStart(2)}. ${ago(a.at).padEnd(9)} ${kinds} ≈${fmt(tokens)} tok · ${items.map(e => e.short).join(' ')}${state}`
+  })
+  return [
+    'context-control · prunes in this session, newest first:',
+    ...lines,
+    '',
+    'Undo the newest: /ctx undo · a given one: /ctx restore <n> · one item: /ctx restore <id>',
+    'Tool results go back in place; images and thinking stay viewable with /ctx show <id> (and Claude can use ctx_restore).',
   ].join('\n')
 }

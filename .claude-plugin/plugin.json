@@ -32,6 +32,18 @@
       "title": "Prune marks on /compact",
       "description": "Apply marked items when /compact or auto-compact runs, and ask the summary to keep pinned items.",
       "default": true
+    },
+    "autoSuggest": {
+      "type": "boolean",
+      "title": "Suggest what to prune",
+      "description": "Flag likely-safe items (results of a call that ran again, large old results, old images and thinking) with [?] in the pane and the status line.",
+      "default": true
+    },
+    "largeResultTokens": {
+      "type": "number",
+      "title": "Large result (tokens)",
+      "description": "Tool results at least this big and 3+ turns old are suggested.",
+      "default": 2000
     }
   }
 }

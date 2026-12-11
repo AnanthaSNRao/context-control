@@ -27,6 +27,30 @@ const oneLine = (s: string, max: number): string => {
   return t.length > max ? `${t.slice(0, max - 1)}…` : t
 }
 
+/**
+ * What makes two calls of a tool "the same", so a later one supersedes an
+ * earlier one's result: the tool and its main input. A Read's line range is
+ * its scope: a later full read covers any earlier range.
+ */
+export function callKey(tool: string, input: Record<string, unknown>): { key: string; scope: string } | undefined {
+  const s = (k: string) => str(input[k]).trim()
+  const n = (k: string) => (input[k] === undefined ? '' : String(input[k]))
+  switch (tool) {
+    case 'Read':
+      return s('file_path') ? { key: `Read:${s('file_path')}`, scope: n('offset') || n('limit') ? `${n('offset')}+${n('limit')}` : '' } : undefined
+    case 'Bash':
+      return s('command') ? { key: `Bash:${s('command').replace(/\s+/g, ' ')}`, scope: '' } : undefined
+    case 'Grep':
+      return { key: `Grep:${s('pattern')}|${s('path')}|${s('glob')}|${s('type')}|${s('output_mode')}`, scope: '' }
+    case 'Glob':
+      return { key: `Glob:${s('pattern')}|${s('path')}`, scope: '' }
+    case 'WebFetch':
+      return s('url') ? { key: `WebFetch:${s('url')}|${s('prompt')}`, scope: '' } : undefined
+    default:
+      return undefined
+  }
+}
+
 /** A short description of what a tool was called with. */
 export function describeInput(tool: string, input: Record<string, unknown>): string {
   const raw =
@@ -150,12 +174,15 @@ export function indexWithBlocks(messages: readonly ApiMessage[]): { index: Conte
             ? (b.content as Block[])
             : [{ type: 'text', text: str(b.content) }]
           const body = parts.filter(p => p.type === 'text').map(p => str(p.text)).join('\n')
+          const same = callKey(tool, call?.input ?? {})
           push(
             {
               id,
               short: id.slice(-8),
               kind: 'tool-result',
               tool,
+              key: same?.key,
+              scope: same?.scope,
               label,
               tokens: estimateTokens(body),
               turn: t,

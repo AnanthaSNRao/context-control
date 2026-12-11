@@ -4,6 +4,7 @@ import type { EngineInterface } from 'claude-code'
 
 import { calibrate } from './estimate'
 import type { ContextIndex, UsageSummary } from '../types'
+import { agentUsage, type AgentLite } from './agents'
 import { buildIndex, scaleIndex } from './model'
 
 export type Snapshot = {
@@ -66,4 +67,40 @@ export async function readSnapshot($: EngineInterface): Promise<Snapshot | { den
   const raw = buildIndex(rows)
   const scale = calibrate(raw.totals.all, read?.messagesTokens)
   return { index: scaleIndex(raw, scale), usage: read?.usage, scale }
+}
+
+/** Every subagent the session knows, as plain data. */
+export async function listAgents($: EngineInterface): Promise<AgentLite[]> {
+  try {
+    return (await $.agent.list())
+      .filter(a => a.kind === 'local_agent' || a.kind === 'in_process_teammate')
+      .map(a => ({
+        id: a.id,
+        description: a.description,
+        type: a.type,
+        status: String(a.status),
+        taskStatus: a.taskStatus,
+        tokenCount: a.tokenCount,
+        contextWindowSize: a.contextWindowSize,
+        startTime: a.startTime,
+      }))
+  } catch {
+    return []
+  }
+}
+
+/**
+ * One agent's context, indexed. Its fill comes from the agent's own token
+ * count; there's no per-agent cache reading or /context breakdown, so it is
+ * uncalibrated.
+ */
+export async function readAgentSnapshot(
+  $: EngineInterface,
+  agentId: string,
+): Promise<(Snapshot & { agent: AgentLite }) | { deny: string }> {
+  const [rows, agents] = await Promise.all([$.session.messages({ agentId, as: 'api' }), listAgents($)])
+  if ('deny' in rows) return { deny: String(rows.deny) }
+  const agent = agents.find(a => a.id === agentId)
+  if (!agent) return { deny: 'no such agent' }
+  return { index: buildIndex(rows), usage: agentUsage(agent), scale: 1, agent }
 }

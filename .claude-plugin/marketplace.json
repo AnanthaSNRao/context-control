@@ -1,0 +1,14 @@
+{
+  "name": "context-control",
+  "owner": {
+    "name": "AnanthaSNRao"
+  },
+  "description": "context-control: view, pin and prune Claude Code context.",
+  "plugins": [
+    {
+      "name": "context-control",
+      "source": "./",
+      "description": "View, pin and prune what fills your Claude Code context: per-item, deterministic, with stubs and restore."
+    }
+  ]
+}
